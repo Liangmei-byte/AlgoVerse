@@ -37,7 +37,7 @@ def test_fair_input_and_unsupported_algorithm():
     with pytest.raises(ValueError, match="identical input"):
         create_plan(request("same_input_comparison", [{"values": [2, 1]}, {"values": [1, 2]}]))
     body = request("same_input_comparison", [{"values": [2, 1]}, {"values": [2, 1]}])
-    body.configurations[1].algorithm = "quick_sort"
+    body.configurations[1].algorithm = "heap_sort"
     with pytest.raises(ValueError, match="not executable"):
         create_plan(body)
 

@@ -36,7 +36,7 @@ def test_missing_context_and_invalid_change():
         started = client.post("/api/v1/conversations", json={"config": {}})
         session_id = started.json()["data"]["session_id"]
         bad = client.post(f"/api/v1/conversations/{session_id}/revise", json={
-            "changes": {"algorithm": "quick_sort"}
+            "changes": {"algorithm": "heap_sort"}
         })
         assert bad.status_code == 422
         assert bad.json()["error"]["code"] == "VALIDATION_ERROR"

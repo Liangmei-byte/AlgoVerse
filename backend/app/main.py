@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from app.ai import errors as ai_errors
 from app.db.experiments import dispose_database, load_result, save_result
 from app.engine.registry import CAPABILITIES
 from app.schemas.models import (
@@ -30,6 +31,7 @@ from app.schemas.models import (
     ReportResult,
 )
 from app.services.ai_parse import PlannerFailure, parse_with_qwen
+from app.services.chat import retrieve_knowledge
 from app.services.conversation import (
     ConversationCapacity,
     ExpiredConversation,
@@ -203,9 +205,20 @@ def not_implemented(request: Request):
     ).model_dump(mode="json"))
 
 
-@app.post("/api/v1/chat", response_model=APIResponse[ChatResult])
+@app.post("/api/v1/chat", response_model=APIResponse[ChatResult], responses=ERROR_RESPONSES)
 def chat(request: Request, body: ChatRequest):
-    return not_implemented(request)
+    if not body.session_id:
+        raise MissingConversation
+    state = conversations.get(body.session_id)
+    try:
+        evidence = retrieve_knowledge(body.message)
+    except ai_errors.AIError as exc:
+        logger.warning("request %s knowledge retrieval failed: %s", request_id(request), exc.code)
+        raise HTTPException(status_code=503, detail="Knowledge retrieval unavailable") from exc
+    return APIResponse(data=ChatResult(
+        session_id=state.session_id, answer=evidence.answer,
+        sources=[item["source_id"] for item in evidence.sources], state=state,
+    ), request_id=request_id(request))
 
 
 @app.post("/api/v1/experiments/parse", response_model=APIResponse[ParseResult],
