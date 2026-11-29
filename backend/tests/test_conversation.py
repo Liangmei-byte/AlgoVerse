@@ -47,6 +47,39 @@ def test_missing_context_and_invalid_change():
         assert no_run.status_code == 409
 
 
+def test_three_turn_array_and_algorithm_parameter_revision():
+    with TestClient(app) as client:
+        started = client.post("/api/v1/conversations", json={
+            "config": {"algorithm": "bubble_sort", "input": {"values": [3, 1, 2], "seed": 42}}
+        })
+        assert started.status_code == 200
+        session_id = started.json()["data"]["session_id"]
+        array_change = client.post(f"/api/v1/conversations/{session_id}/revise", json={
+            "changes": {"input.values": [4, 1, 3]}
+        })
+        assert array_change.status_code == 200
+        assert array_change.json()["data"]["last_config"]["input"]["seed"] == 42
+        assert array_change.json()["data"]["modified_fields"] == ["input.values"]
+        pivot_change = client.post(f"/api/v1/conversations/{session_id}/revise", json={
+            "changes": {"algorithm": "quick_sort", "parameters.pivot_strategy": "random",
+                        "parameters.seed": 7}
+        })
+        assert pivot_change.status_code == 200
+        state = pivot_change.json()["data"]
+        assert state["last_config"]["input"]["values"] == [4, 1, 3]
+        assert state["last_config"]["input"]["seed"] == 42
+        assert state["last_config"]["parameters"] == {"pivot_strategy": "random", "seed": 7}
+        assert set(state["modified_fields"]) == {
+            "algorithm", "parameters.pivot_strategy", "parameters.seed"
+        }
+        run = client.post("/api/v1/experiments/run", json=state["last_config"],
+                          headers={"X-Session-ID": session_id})
+        assert run.status_code == 200
+        assert run.json()["data"]["output"] == [1, 3, 4]
+        refreshed = client.get(f"/api/v1/conversations/{session_id}").json()["data"]
+        assert refreshed["last_run_id"] == run.json()["data"]["run_id"]
+
+
 def test_mock_provider_cannot_set_session_state():
     app.state.parse_provider = lambda request: {
         "config": {"input": {"size": 20, "seed": 42}},
