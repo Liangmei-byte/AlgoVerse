@@ -1,431 +1,562 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import ChatPanel from './components/chat/ChatPanel.vue'
-import ConfigPanel from './components/experiment/ConfigPanel.vue'
-import MetricsPanel from './components/experiment/MetricsPanel.vue'
-import SortStage from './components/visualization/SortStage.vue'
-import { ApiError, api } from './api/client'
+import { computed, nextTick, onMounted, reactive, ref } from "vue";
 import type {
-  AlgorithmCapability,
   ConversationState,
   ExperimentConfig,
   ExperimentResult,
-} from './types/contracts'
+} from "./types/contracts";
+import { api, ApiError, describeError } from "./lib/api";
+import {
+  algorithms,
+  buildConfig,
+  fingerprint,
+  initialDraft,
+  revisions,
+} from "./lib/config";
+import SortPlayer from "./components/SortPlayer.vue";
 
-const ALGO_LABELS: Record<string, string> = {
-  bubble_sort: '冒泡排序',
-  insertion_sort: '插入排序',
-  quick_sort: '快速排序',
-  merge_sort: '归并排序',
-}
-
-function defaultConfig(): ExperimentConfig {
-  return {
-    schema_version: '1.0',
-    algorithm: 'bubble_sort',
-    mode: 'experiment',
-    input: { size: 16, distribution: 'random', seed: 42, values: null },
-    parameters: {},
-    visualization: { enabled: true },
-    metrics: ['comparisons', 'swaps', 'elapsed_ms'],
-  }
-}
-
-const health = ref<'checking' | 'online' | 'offline'>('checking')
-const algorithms = ref<AlgorithmCapability[]>([])
-const session = ref<ConversationState | null>(null)
-const config = ref<ExperimentConfig>(defaultConfig())
-const result = ref<ExperimentResult | null>(null)
-const busy = ref(false)
-const appError = ref<{ code: string; message: string; requestId: string } | null>(null)
-const notice = ref<string | null>(null)
-
-const sessionReady = computed(() => Boolean(session.value?.session_id))
-const algorithmLabel = computed(() => ALGO_LABELS[config.value.algorithm ?? 'bubble_sort'] ?? '排序实验')
-const sessionShort = computed(() => session.value?.session_id.slice(0, 8) ?? '—')
-const errorMeta = computed(() => {
-  if (!appError.value) return null
-  return appError.value.requestId
-    ? `${appError.value.code} · ${appError.value.requestId}`
-    : appError.value.code
-})
-
-onMounted(bootstrap)
-
-function setError(error: unknown) {
-  if (error instanceof ApiError) {
-    appError.value = { code: error.code, message: error.message, requestId: error.requestId }
-  } else {
-    appError.value = {
-      code: 'UNKNOWN_ERROR',
-      message: error instanceof Error ? error.message : '未知错误',
-      requestId: '',
-    }
-  }
-}
-
-function flash(message: string) {
-  notice.value = message
-  setTimeout(() => {
-    if (notice.value === message) notice.value = null
-  }, 3200)
-}
-
-async function bootstrap() {
-  appError.value = null
-  health.value = 'checking'
-  busy.value = true
+const draft = reactive(initialDraft());
+const health = ref("检查中"),
+  error = ref(""),
+  chatError = ref(""),
+  configError = ref("");
+const operation = ref(""),
+  session = ref<ConversationState | null>(null);
+const confirmed = ref<ExperimentConfig | null>(null),
+  result = ref<ExperimentResult | null>(null);
+const message = ref(""),
+  lookupId = ref(""),
+  lookupStatus = ref(""),
+  chatList = ref<HTMLElement>();
+const player = ref<InstanceType<typeof SortPlayer>>();
+type Message = {
+  id: number;
+  role: "user" | "assistant";
+  text: string;
+  sources?: string[];
+};
+const messages = ref<Message[]>([]);
+let messageId = 0;
+const busy = computed(() => Boolean(operation.value));
+const selected = computed(
+  () => algorithms.find((item) => item.id === draft.algorithm)!,
+);
+const currentConfig = computed(() => {
   try {
-    const status = await api.health()
-    health.value = status.status === 'ok' ? 'online' : 'offline'
+    return buildConfig(draft);
   } catch {
-    health.value = 'offline'
+    return null;
   }
+});
+const dirty = computed(
+  () =>
+    !confirmed.value ||
+    !currentConfig.value ||
+    fingerprint(currentConfig.value) !== fingerprint(confirmed.value),
+);
+const resultLabel = computed(
+  () =>
+    algorithms.find((item) => item.id === result.value?.config.algorithm)
+      ?.label ?? "",
+);
+const metricLabels: Record<string, string> = {
+  comparisons: "比较次数",
+  swaps: "交换次数",
+  writes: "写入次数",
+  max_recursion_depth: "最大递归深度",
+  elapsed_ms: "执行耗时 / ms",
+};
+
+async function checkHealth() {
   try {
-    algorithms.value = await api.algorithms()
+    health.value = (await api.health()).status === "ok" ? "已连接" : "异常";
   } catch {
-    algorithms.value = []
+    health.value = "未连接";
   }
+}
+onMounted(checkHealth);
+function handleError(cause: unknown) {
+  if (
+    cause instanceof ApiError &&
+    ["SESSION_EXPIRED", "CONTEXT_CONFLICT", "CONFIG_CONFLICT"].includes(
+      cause.code,
+    )
+  ) {
+    session.value = null;
+    confirmed.value = null;
+  }
+  return describeError(cause);
+}
+async function confirmConfig() {
+  if (busy.value) return;
+  configError.value = "";
+  error.value = "";
+  operation.value = "confirm";
+  player.value?.pause();
   try {
-    await createSession(config.value)
-  } catch (error) {
-    setError(error)
+    const config = buildConfig(draft);
+    // The revision API cannot remove quick-sort parameter keys. Start a fresh
+    // session when switching away instead of submitting invalid leftovers.
+    const removed = Object.keys(
+      session.value?.last_config?.parameters ?? {},
+    ).some((key) => !(key in (config.parameters ?? {})));
+    const next =
+      session.value && !removed
+        ? await api.revise(session.value.session_id, revisions(config))
+        : await api.start(config);
+    if (!next.last_config) throw new Error("后端未返回确认配置，请重试。");
+    session.value = next;
+    confirmed.value = next.last_config;
+  } catch (cause) {
+    configError.value = handleError(cause);
   } finally {
-    busy.value = false
+    operation.value = "";
   }
 }
-
-async function createSession(next: ExperimentConfig) {
-  const state = await api.createConversation(next)
-  session.value = state
-  config.value = state.last_config ?? next
-  result.value = null
-}
-
-function diffConfig(base: ExperimentConfig | null | undefined, next: ExperimentConfig) {
-  const changes: Record<string, unknown> = {}
-  if (!base) return changes
-
-  if ((base.algorithm ?? 'bubble_sort') !== (next.algorithm ?? 'bubble_sort')) {
-    changes.algorithm = next.algorithm
-  }
-
-  const baseInput = base.input ?? {}
-  const nextInput = next.input ?? {}
-  const baseValues = baseInput.values ?? null
-  const nextValues = nextInput.values ?? null
-  if (JSON.stringify(baseValues) !== JSON.stringify(nextValues)) {
-    changes['input.values'] = nextValues
-  }
-  if ((baseInput.size ?? 20) !== (nextInput.size ?? 20)) {
-    changes['input.size'] = nextInput.size ?? 20
-  }
-  if ((baseInput.distribution ?? 'random') !== (nextInput.distribution ?? 'random')) {
-    changes['input.distribution'] = nextInput.distribution ?? 'random'
-  }
-  if ((baseInput.seed ?? 42) !== (nextInput.seed ?? 42)) {
-    changes['input.seed'] = nextInput.seed ?? 42
-  }
-
-  const baseParams = base.parameters ?? {}
-  const nextParams = next.parameters ?? {}
-  if (JSON.stringify(baseParams) !== JSON.stringify(nextParams)) {
-    if ((baseParams.pivot_strategy ?? 'first') !== (nextParams.pivot_strategy ?? 'first')) {
-      changes['parameters.pivot_strategy'] = nextParams.pivot_strategy ?? 'first'
-    }
-    if (baseParams.seed !== nextParams.seed) {
-      changes['parameters.seed'] = nextParams.seed ?? null
-    }
-  }
-
-  if ((base.visualization?.enabled ?? true) !== (next.visualization?.enabled ?? true)) {
-    changes['visualization.enabled'] = next.visualization?.enabled ?? true
-  }
-  if (JSON.stringify(base.metrics ?? []) !== JSON.stringify(next.metrics ?? [])) {
-    changes.metrics = next.metrics ?? []
-  }
-  return changes
-}
-
-async function runExperiment() {
-  if (busy.value) return
-  busy.value = true
-  appError.value = null
+async function run() {
+  if (busy.value || dirty.value || !confirmed.value || !session.value) return;
+  operation.value = "run";
+  error.value = "";
+  lookupStatus.value = "";
+  player.value?.pause();
   try {
-    if (!session.value) await createSession(config.value)
-    const active = session.value
-    if (!active) throw new Error('会话未建立')
-
-    const changes = diffConfig(active.last_config, config.value)
-    let runningConfig = active.last_config ?? config.value
-    if (Object.keys(changes).length) {
-      const revised = await api.reviseConversation(active.session_id, changes)
-      session.value = revised
-      runningConfig = revised.last_config ?? config.value
-      config.value = runningConfig
-    }
-
-    result.value = await api.runExperiment(runningConfig, active.session_id)
-  } catch (error) {
-    setError(error)
-    if (error instanceof ApiError && error.status === 409) {
-      flash('会话状态冲突，正在重建会话后重试')
-    }
+    result.value = await api.run(confirmed.value, session.value.session_id);
+    session.value = { ...session.value, last_run_id: result.value.run_id };
+    lookupId.value = result.value.run_id;
+  } catch (cause) {
+    error.value = handleError(cause);
   } finally {
-    busy.value = false
+    operation.value = "";
   }
 }
-
-function resetConfig() {
-  if (session.value?.last_config) {
-    config.value = session.value.last_config
-    flash('已恢复为会话确认配置')
-  }
-}
-
-async function handleParse(text: string) {
-  if (busy.value) return
-  busy.value = true
-  appError.value = null
+async function loadRun() {
+  if (busy.value || !lookupId.value.trim()) return;
+  operation.value = "lookup";
+  error.value = "";
+  lookupStatus.value = "";
+  player.value?.pause();
   try {
-    const parsed = await api.parseText(text)
-    if (!parsed.session_id) throw new Error('解析响应缺少 session_id')
-    session.value = {
-      session_id: parsed.session_id,
-      current_algorithm: parsed.config.algorithm,
-      last_config: parsed.config,
-      last_run_id: null,
-      summary: '',
-      modified_fields: [],
-    }
-    config.value = parsed.config
-    result.value = null
-    flash(`解析完成（source=${parsed.source}），已新建会话`)
-  } catch (error) {
-    setError(error)
+    result.value = await api.load(lookupId.value.trim());
+    lookupStatus.value =
+      "已从 SQLite 回查。画面与指标对应此历史实验；右侧编辑配置保持不变。";
+  } catch (cause) {
+    error.value = handleError(cause);
   } finally {
-    busy.value = false
+    operation.value = "";
   }
 }
-
-async function newSession() {
-  if (busy.value) return
-  busy.value = true
-  appError.value = null
-  try {
-    await createSession(config.value)
-    flash('已新建会话')
-  } catch (error) {
-    setError(error)
-  } finally {
-    busy.value = false
+async function sendMessage() {
+  const text = message.value.trim();
+  if (busy.value || !text) return;
+  if (text.length > 2000) {
+    chatError.value = "问题不能超过 2000 个字符。";
+    return;
   }
+  operation.value = "chat";
+  chatError.value = "";
+  messages.value.push({ id: ++messageId, role: "user", text });
+  message.value = "";
+  await nextTick();
+  chatList.value?.scrollTo({ top: chatList.value.scrollHeight });
+  try {
+    if (!session.value)
+      session.value = await api.start(
+        confirmed.value ?? buildConfig(initialDraft()),
+      );
+    const response = await api.chat(text, session.value.session_id);
+    session.value = response.state;
+    messages.value.push({
+      id: ++messageId,
+      role: "assistant",
+      text: response.answer,
+      sources: response.sources,
+    });
+  } catch (cause) {
+    chatError.value = handleError(cause);
+    message.value = text;
+  } finally {
+    operation.value = "";
+    await nextTick();
+    chatList.value?.scrollTo({
+      top: chatList.value.scrollHeight,
+      behavior: "smooth",
+    });
+  }
+}
+function onChatKey(event: KeyboardEvent) {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    void sendMessage();
+  }
+}
+function metric(value: number, key: string) {
+  return key === "elapsed_ms" ? value.toFixed(3) : String(value);
 }
 </script>
 
 <template>
   <div class="app-shell">
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark mono">AV</div>
-        <div>
-          <h1>AlgoVerse</h1>
-          <p class="micro-label">Algorithm Observatory · D7 Integration</p>
-        </div>
-      </div>
-
-      <div class="status-strip">
-        <span class="badge" :class="health === 'online' ? 'badge--ok' : health === 'offline' ? 'badge--bad' : ''">
-          <i class="status-dot" :class="`status-dot--${health}`" />
-          {{ health === 'online' ? '后端在线' : health === 'offline' ? '后端离线' : '检测中' }}
-        </span>
-        <span class="badge mono">session {{ sessionShort }}</span>
-        <span class="badge badge--warn">真实接口 · 无模拟轨迹</span>
-        <button class="btn btn--ghost new-session" :disabled="busy" @click="newSession">新会话</button>
+      <a class="brand" href="./" aria-label="AlgoVerse 首页"
+        ><span class="brand-mark">A<span>·</span></span
+        ><strong>AlgoVerse</strong><span class="brand-divider" /><span
+          class="brand-subtitle"
+          >算法实验工作台</span
+        ></a
+      >
+      <div class="header-right">
+        <span class="preview-tag">D7 PREVIEW</span
+        ><button class="health" @click="checkHealth" aria-label="检查后端连接">
+          <i :class="{ online: health === '已连接' }" />后端{{ health }}
+        </button>
       </div>
     </header>
-
-    <div v-if="notice" class="notice mono">{{ notice }}</div>
-
-    <div v-if="appError" class="app-error-wrap">
-      <div class="error-box">
-        <strong>{{ appError.code }}{{ appError.requestId ? ` · ${appError.requestId}` : '' }}</strong>
-        <span>{{ appError.message }}</span>
+    <div class="intro">
+      <div>
+        <span class="eyebrow">EXPLORE · EXPERIMENT · UNDERSTAND</span>
+        <h1>让算法的每一步，<span>看得见。</span></h1>
+        <p>从一个问题开始，用真实实验探索排序的运行方式。</p>
       </div>
-      <button class="btn btn--ghost" @click="appError = null">关闭</button>
+      <div class="intro-note">
+        <span>01</span> 提问理解 <b>→</b> <span>02</span> 配置实验 <b>→</b>
+        <span>03</span> 观察验证
+      </div>
     </div>
-
     <main class="workspace">
-      <ChatPanel
-        :key="session?.session_id ?? 'no-session'"
-        :session-id="session?.session_id ?? null"
-        :algorithm-label="algorithmLabel"
-      />
-
-      <div class="stage-col">
-        <SortStage :result="result" :loading="busy" :algorithm-label="algorithmLabel" />
-        <MetricsPanel :result="result" />
-      </div>
-
-      <ConfigPanel
-        :config="config"
-        :algorithms="algorithms"
-        :busy="busy"
-        :session-ready="sessionReady"
-        :error="appError?.message ?? null"
-        :error-meta="errorMeta"
-        @update:config="config = $event"
-        @run="runExperiment"
-        @reset="resetConfig"
-        @parse="handleParse"
-      />
+      <aside class="chat-panel panel" aria-label="AI 聊天">
+        <div class="panel-heading">
+          <div class="assistant-title">
+            <span class="assistant-icon">✧</span>
+            <div>
+              <h2>AI 学习助手</h2>
+              <span class="muted small">算法知识，随时提问</span>
+            </div>
+          </div>
+          <span class="tag">基础检索</span>
+        </div>
+        <div
+          class="chat-list"
+          ref="chatList"
+          aria-live="polite"
+          aria-relevant="additions"
+        >
+          <div class="welcome">
+            <span class="eyebrow">LET'S EXPLORE</span>
+            <h3>今天想理解<br />哪一种排序？</h3>
+            <p>我会从算法知识库检索相关内容，并展示摘要及来源。</p>
+            <p class="chat-scope">
+              当前为基础检索摘要，非 Qwen 生成式回答。聊天不会自动修改实验配置。
+            </p>
+          </div>
+          <div v-if="!messages.length" class="suggestions">
+            <button
+              v-for="question in [
+                '快速排序最坏情况是什么？',
+                '插入排序适合什么数据？',
+                '归并排序为什么是稳定的？',
+              ]"
+              :key="question"
+              @click="message = question"
+              :disabled="busy"
+            >
+              {{ question }} <span>↗</span>
+            </button>
+          </div>
+          <article
+            v-for="item in messages"
+            :key="item.id"
+            :class="['message', item.role]"
+            :data-testid="`message-${item.role}`"
+          >
+            <span class="message-author">{{
+              item.role === "user" ? "你" : "知识库检索摘要"
+            }}</span>
+            <p>{{ item.text }}</p>
+            <div v-if="item.sources?.length" class="sources">
+              <span>检索来源</span
+              ><code v-for="source in item.sources" :key="source">{{
+                source
+              }}</code>
+            </div>
+          </article>
+          <p v-if="operation === 'chat'" class="typing" role="status">
+            正在检索知识库…
+          </p>
+        </div>
+        <div class="chat-compose">
+          <p v-if="chatError" class="notice error" role="alert">
+            {{ chatError }}
+          </p>
+          <label class="sr-only" for="chat-input">输入算法问题</label
+          ><textarea
+            id="chat-input"
+            v-model="message"
+            placeholder="询问算法原理、复杂度或适用场景…"
+            rows="3"
+            maxlength="2000"
+            @keydown="onChatKey"
+            :disabled="operation === 'chat'"
+          />
+          <div class="compose-footer">
+            <span>Enter 发送 · Shift + Enter 换行</span
+            ><button
+              class="primary"
+              @click="sendMessage"
+              :disabled="busy || !message.trim()"
+            >
+              {{ operation === "chat" ? "检索中" : "发送 ↑" }}
+            </button>
+          </div>
+        </div>
+      </aside>
+      <section class="experiment-column" aria-label="实验工作区">
+        <div class="algorithm-tabs" role="group" aria-label="选择排序算法">
+          <button
+            v-for="algorithm in algorithms"
+            :key="algorithm.id"
+            :class="{ active: draft.algorithm === algorithm.id }"
+            :aria-pressed="draft.algorithm === algorithm.id"
+            :disabled="busy"
+            @click="
+              draft.algorithm = algorithm.id;
+              player?.pause();
+            "
+          >
+            {{ algorithm.label }}
+          </button>
+        </div>
+        <div class="algorithm-description">
+          <span class="algorithm-number">{{
+            String(
+              algorithms.findIndex((item) => item.id === draft.algorithm) + 1,
+            ).padStart(2, "0")
+          }}</span>
+          <div>
+            <h2>{{ selected.english }}</h2>
+            <p>{{ selected.description }}</p>
+          </div>
+        </div>
+        <p v-if="result" class="result-context">
+          当前回放：<strong>{{ resultLabel }}</strong> ·
+          {{ result.input.length }} 个元素 ·
+          {{ new Date(result.created_at).toLocaleTimeString() }}
+          <span v-if="result.config.algorithm !== draft.algorithm"
+            >（与待运行算法不同）</span
+          >
+        </p>
+        <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+        <SortPlayer ref="player" :result="result" />
+        <section class="panel results-panel" aria-label="指标与验证结果">
+          <div class="panel-heading">
+            <div>
+              <span class="eyebrow">MEASURE & VERIFY</span>
+              <h2>实验结果</h2>
+            </div>
+            <span
+              v-if="result"
+              :class="[
+                'validation-badge',
+                result.validation.valid ? 'valid' : 'invalid',
+              ]"
+              data-testid="validation"
+              >{{ result.validation.valid ? "✓ 验证通过" : "✕ 验证失败" }}</span
+            >
+          </div>
+          <div v-if="!result" class="empty-results">
+            运行后展示真实指标、最终输出与后端验证结果。
+          </div>
+          <template v-else
+            ><div class="metric-grid">
+              <div
+                v-for="(value, key) in result.metrics"
+                :key="key"
+                class="metric"
+              >
+                <span>{{ metricLabels[key] ?? key }}</span
+                ><strong :data-testid="`metric-${key}`">{{
+                  metric(value, key)
+                }}</strong>
+              </div>
+            </div>
+            <div class="array-result">
+              <span>输入</span
+              ><code data-testid="result-input"
+                >[{{ result.input.join(", ") }}]</code
+              >
+            </div>
+            <div class="array-result">
+              <span>输出</span
+              ><code data-testid="result-output"
+                >[{{ result.output.join(", ") }}]</code
+              >
+            </div>
+            <p
+              v-if="result.validation.reason"
+              :class="['notice', result.validation.valid ? '' : 'error']"
+            >
+              {{ result.validation.reason }}
+            </p>
+            <p class="small muted">
+              状态：{{ result.status }} · 轨迹事件：{{ result.trace.length }} ·
+              {{ result.trace_truncated ? "轨迹已截断" : "轨迹未截断" }}
+            </p>
+            <p class="run-id">
+              RUN ID <code data-testid="run-id">{{ result.run_id }}</code>
+            </p></template
+          >
+          <form class="lookup" @submit.prevent="loadRun">
+            <label for="run-lookup">历史实验回查</label>
+            <div>
+              <input
+                id="run-lookup"
+                v-model="lookupId"
+                placeholder="输入 run_id，从 SQLite 读取"
+                :disabled="busy"
+              /><button class="secondary" :disabled="busy || !lookupId.trim()">
+                {{ operation === "lookup" ? "读取中…" : "回查" }}
+              </button>
+            </div>
+            <p v-if="lookupStatus" class="notice success" role="status">
+              {{ lookupStatus }}
+            </p>
+          </form>
+        </section>
+      </section>
+      <aside class="config-panel panel" aria-label="实验配置">
+        <div class="panel-heading">
+          <div>
+            <span class="eyebrow">EXPERIMENT SETUP</span>
+            <h2>实验配置</h2>
+          </div>
+          <span :class="['tag', !dirty && 'confirmed']">{{
+            dirty ? "待确认" : "已确认"
+          }}</span>
+        </div>
+        <fieldset :disabled="busy">
+          <legend class="sr-only">编辑实验参数</legend>
+          <div class="field">
+            <label>当前算法</label>
+            <div class="selected-algorithm">
+              {{ selected.label }} <span>↗</span>
+            </div>
+          </div>
+          <div class="field">
+            <label for="input-mode">数据来源</label
+            ><select id="input-mode" v-model="draft.inputMode">
+              <option value="manual">手动输入数组</option>
+              <option value="generated">后端生成数据</option>
+            </select>
+          </div>
+          <div v-if="draft.inputMode === 'manual'" class="field">
+            <label for="values"
+              >整数数组
+              <span>{{ currentConfig?.input?.size ?? "—" }} 项</span></label
+            ><textarea
+              id="values"
+              v-model="draft.values"
+              rows="3"
+              placeholder="例如 3, 1, 2"
+            />
+            <p class="field-help">
+              逗号分隔，支持负数、重复值。留空表示空数组。
+            </p>
+          </div>
+          <template v-else
+            ><div class="field">
+              <label for="size">数据规模</label
+              ><input
+                id="size"
+                v-model.number="draft.size"
+                type="number"
+                min="0"
+                max="2000"
+                step="1"
+              />
+            </div>
+            <div class="field">
+              <label for="distribution">数据分布</label
+              ><select id="distribution" v-model="draft.distribution">
+                <option value="random">随机分布</option>
+                <option value="sorted">已经有序</option>
+                <option value="reversed">逆序排列</option>
+              </select>
+            </div></template
+          >
+          <div class="field">
+            <label for="seed">数据随机种子</label
+            ><input
+              id="seed"
+              v-model.number="draft.seed"
+              type="number"
+              step="1"
+            />
+            <p class="field-help">用于后端生成数据，固定种子可复现实验。</p>
+          </div>
+          <div v-if="draft.algorithm === 'quick_sort'" class="parameter-group">
+            <span class="eyebrow">QUICK SORT PARAMETERS</span>
+            <div class="field">
+              <label for="pivot">枢轴策略</label
+              ><select id="pivot" v-model="draft.pivotStrategy">
+                <option value="first">首元素 first</option>
+                <option value="random">随机 random</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="pivot-seed">枢轴随机种子</label
+              ><input
+                id="pivot-seed"
+                v-model.number="draft.pivotSeed"
+                type="number"
+                step="1"
+              />
+            </div>
+          </div>
+          <label class="checkbox-field"
+            ><input v-model="draft.visualization" type="checkbox" />开启排序动画
+            <span>≤ 40 项</span></label
+          >
+          <p class="field-help">
+            关闭动画可运行最多 2,000 项数据，仅展示指标与结果。
+          </p>
+        </fieldset>
+        <p v-if="configError" class="notice error" role="alert">
+          {{ configError }}
+        </p>
+        <div class="confirmation-note">
+          <span>{{ dirty ? "①" : "✓" }}</span>
+          <p>
+            {{
+              dirty
+                ? "参数修改后需重新确认。确认配置不会执行排序。"
+                : "后端已确认配置，可以开始运行。"
+            }}
+          </p>
+        </div>
+        <button
+          class="secondary full"
+          :disabled="busy || !dirty"
+          @click="confirmConfig"
+        >
+          {{ operation === "confirm" ? "确认中…" : "确认配置" }}
+        </button>
+        <button
+          class="primary full run-button"
+          :disabled="busy || dirty || !session"
+          @click="run"
+        >
+          {{ operation === "run" ? "运行中…" : "▶ 运行实验" }}
+        </button>
+        <details v-if="confirmed" class="confirmed-config">
+          <summary>查看已确认配置</summary>
+          <pre data-testid="confirmed-config">{{
+            JSON.stringify(confirmed, null, 2)
+          }}</pre>
+        </details>
+      </aside>
     </main>
-
-    <footer class="footline">
-      <span class="micro-label">POST /chat · /parse · /run · GET /experiments/&#123;run_id&#125;</span>
-      <span class="micro-label">D7 preview · 真实后端联调</span>
+    <footer class="page-footer">
+      <span>AlgoVerse · 用实验理解算法</span
+      ><span>真实执行轨迹 / 可复现参数 / 可回查结果</span>
     </footer>
   </div>
 </template>
-
-<style scoped>
-.app-shell {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 18px 22px 12px;
-  min-height: 100vh;
-  max-width: 1720px;
-  margin: 0 auto;
-}
-
-.topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  flex-wrap: wrap;
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.brand-mark {
-  width: 42px;
-  height: 42px;
-  display: grid;
-  place-items: center;
-  border-radius: 12px;
-  border: 1px solid rgba(94, 234, 212, 0.45);
-  background: rgba(94, 234, 212, 0.08);
-  color: var(--mint);
-  font-size: 13px;
-  letter-spacing: 0.1em;
-}
-
-.brand h1 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  line-height: 1.1;
-}
-
-.brand p {
-  margin: 2px 0 0;
-}
-
-.status-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--muted);
-}
-
-.status-dot--online {
-  background: var(--green);
-  box-shadow: 0 0 8px rgba(74, 222, 128, 0.7);
-}
-
-.status-dot--offline {
-  background: var(--coral);
-}
-
-.new-session {
-  padding: 4px 10px;
-  font-size: 11px;
-}
-
-.notice {
-  border: 1px solid rgba(94, 234, 212, 0.3);
-  background: rgba(94, 234, 212, 0.07);
-  color: var(--mint);
-  border-radius: 8px;
-  padding: 6px 12px;
-  font-size: 11px;
-  letter-spacing: 0.05em;
-}
-
-.app-error-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.app-error-wrap .error-box {
-  flex: 1;
-}
-
-.workspace {
-  flex: 1;
-  min-height: 660px;
-  display: grid;
-  grid-template-columns: 330px minmax(0, 1fr) 352px;
-  gap: 12px;
-  align-items: stretch;
-}
-
-.stage-col {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-  min-height: 0;
-}
-
-.chat-panel,
-.config-panel {
-  height: calc(100vh - 148px);
-  min-height: 620px;
-}
-
-.footline {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 2px;
-}
-
-@media (max-width: 1180px) {
-  .workspace {
-    grid-template-columns: 1fr;
-    min-height: 0;
-  }
-
-  .chat-panel,
-  .config-panel {
-    height: 620px;
-  }
-}
-</style>
